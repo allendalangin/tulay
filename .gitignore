@@ -1,0 +1,12 @@
+# OS / editor
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/*
+!.vscode/extensions.json
+# Local-only files
+*.zip
+.env
+.env.*
+node_modules/
+*.log
