@@ -58,7 +58,7 @@ async function boot(){let c=window.TULAY_CONFIG;if(!c||!c.url.startsWith('https:
   cleanAuthUrl();
   try{let s=await checked(client.auth.getSession());if(s.session){if(recovering)resetPage();else await loadAccount()}else{if(hadToken&&!authNotice)authNotice='We could not finish signing you in from that link. If your email is confirmed, please sign in.';login()}}catch(e){me=null;login();fail(e)}finally{booted=true}}
 
-// ---------- Live rooms + village over Supabase Realtime ----------
+// ---------- Live rooms, village + public rooms over Supabase Realtime ----------
 let live = null, chatRows = [], chatRoom = '';
 const liveNames = {};
 const nameOf = uid => db.users[uid]?.name || liveNames[uid] || 'Member';
@@ -71,7 +71,7 @@ function cleanAvatar(a) {
   return out;
 }
 
-// chat
+// chat (private rooms)
 function setChat(id, rows) {
   rows = rows.slice().sort((a, b) => a.id - b.id).slice(-200);
   chatRows = rows; chatRoom = id;
@@ -97,7 +97,7 @@ function startPolling(id) {
   }, 2500);
 }
 
-// presence + movement
+// presence + movement + talking
 function setLiveStatus(text) { const el = $('livestatus'); if (el) el.textContent = text; }
 function updateHereNow() {
   const el = $('herenow'); if (!el) return;
@@ -105,11 +105,12 @@ function updateHereNow() {
   const list = names.slice(0, 12).join(', ') + (names.length > 12 ? ' and ' + (names.length - 12) + ' more' : '');
   el.innerHTML = names.length
     ? `<strong>${n} people here</strong> · You, ${list}`
-    : (live && live.kind === 'village' ? '<strong>1 person here</strong> · Only you are in the village right now.' : 'Only you are here right now.');
+    : (live && live.kind !== 'room' ? '<strong>1 person here</strong> · Only you are ' + (live.kind === 'village' ? 'in the village' : 'in this room') + ' right now.' : 'Only you are here right now.');
 }
+const topicOf = (id, kind) => kind === 'village' ? 'village' : kind === 'public' ? 'public:' + String(id).toLowerCase().replace(/[^a-z]/g, '') : 'room:' + id;
+const liveHere = L => L.kind === 'village' ? screen === 'world' : L.kind === 'public' ? screen === 'public' && zone === L.id : screen === 'room' && room === L.id;
 function stillHere(L) {
-  const here = L.kind === 'village' ? screen === 'world' : screen === 'room' && room === L.id;
-  if (live === L && here && $('map')) return true;
+  if (live === L && liveHere(L) && $('map')) return true;
   if (live === L) leaveLive();
   return false;
 }
@@ -138,6 +139,15 @@ function moveOther(L, p) {
   o.x = clampX(p.x); o.y = clampY(p.y);
   repaintRoom();
 }
+function hearSay(L, p) {
+  if (!stillHere(L) || !p || typeof p.uid !== 'string' || p.uid === me || typeof p.text !== 'string') return;
+  const o = others[p.uid], t = p.text.replace(/\s+/g, ' ').trim().slice(0, 120); if (!o || !t) return;
+  showSay(p.uid, o.name, t);
+}
+onSay = text => {
+  const L = live; if (!L || !L.ready || L.kind === 'room' || !liveHere(L)) return;
+  Promise.resolve(L.ch.send({ type: 'broadcast', event: 'say', payload: { uid: me, text } })).catch(() => {});
+};
 function trackNow() {
   const L = live; if (!L || !L.ready) return;
   const u = user();
@@ -157,7 +167,7 @@ function sendMove() {
   trackSoon(1000);
 }
 onAvatarMove = (x, y) => {
-  const L = live; if (!L || !(L.kind === 'village' ? screen === 'world' : screen === 'room' && room === L.id)) return;
+  const L = live; if (!L || !liveHere(L)) return;
   L.pending = { x: Math.round(clampX(x)), y: Math.round(clampY(y)) };
   const wait = 100 - (Date.now() - L.lastSent);
   if (wait <= 0) sendMove(); else if (!L.sendT) L.sendT = setTimeout(sendMove, wait);
@@ -171,25 +181,26 @@ async function joinLive(id, kind = 'room') {
   live = L;
   try { const s = await client.auth.getSession(); const tok = s.data?.session?.access_token; if (tok) await client.realtime.setAuth(tok); } catch {}
   if (live !== L) return;
-  setLiveStatus(kind === 'village' ? 'Connecting to the village…' : 'Connecting to the live room…');
+  setLiveStatus(kind === 'village' ? 'Connecting to the village…' : kind === 'public' ? 'Connecting to the ' + id + ' room…' : 'Connecting to the live room…');
   updateHereNow();
 
-  L.ch = client.channel(kind === 'village' ? 'village' : 'room:' + id, { config: { private: true, presence: { key: me }, broadcast: { self: false } } });
+  L.ch = client.channel(topicOf(id, kind), { config: { private: true, presence: { key: me }, broadcast: { self: false } } });
   L.ch
     .on('presence', { event: 'sync' }, () => syncPresence(L))
     .on('broadcast', { event: 'move' }, ({ payload }) => moveOther(L, payload))
+    .on('broadcast', { event: 'say' }, ({ payload }) => hearSay(L, payload))
     .subscribe(status => {
       if (live !== L) return;
       if (status === 'SUBSCRIBED') { L.ready = true; setLiveStatus(''); trackNow(); }
       else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
         L.ready = false;
-        setLiveStatus(kind === 'village'
+        setLiveStatus(kind !== 'room'
           ? 'Other explorers are unavailable right now (live connection failed). You can still explore on your own.'
           : 'Live avatars are unavailable right now. Chat still refreshes every few seconds.');
       } else if (status === 'CLOSED') L.ready = false;
     });
 
-  if (kind === 'village') return;
+  if (kind !== 'room') return;
   L.chat = client.channel('chat:' + id, { config: { private: true } });
   L.chat
     .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'messages', filter: 'room=eq.' + id }, ({ new: m }) => {
@@ -206,13 +217,14 @@ function leaveLive() {
 }
 
 // Leave the live room whenever another screen opens.
-for (const n of ['home', 'rooms', 'teacher', 'world', 'personal', 'customize', 'progress', 'settings', 'lesson', 'openZone', 'builder', 'login', 'resetPage']) {
+for (const n of ['home', 'rooms', 'teacher', 'world', 'personal', 'customize', 'progress', 'settings', 'lesson', 'openZone', 'zoneLessons', 'publicRoom', 'builder', 'login', 'resetPage']) {
   const f = window[n];
   if (typeof f === 'function') window[n] = function (...a) { leaveLive(); return f.apply(this, a); };
 }
 window.addEventListener('pagehide', leaveLive);
-// The Learning village is shared by everyone who is signed in.
 {
   const openWorld = window.world;
   window.world = function (...a) { const r = openWorld.apply(this, a); if (client && me) joinLive('village', 'village'); return r; };
+  const openPublic = window.publicRoom;
+  window.publicRoom = function (...a) { const r = openPublic.apply(this, a); if (client && me) joinLive(zone, 'public'); return r; };
 }
